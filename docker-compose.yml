@@ -1,0 +1,29 @@
+services:
+  app:
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      CHATRELAY_DATABASE_URL: postgresql+asyncpg://chat:chat@postgres:5432/chat
+      CHATRELAY_REDIS_URL: redis://redis:6379/0
+      CHATRELAY_LLM_PROVIDER: ${CHATRELAY_LLM_PROVIDER:-fake}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  postgres:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: chat, POSTGRES_PASSWORD: chat, POSTGRES_DB: chat }
+    ports: ["55432:5432"]  # non-default host port, to avoid clashing with a local Postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U chat"]
+      interval: 2s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports: ["56379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 20
