@@ -22,8 +22,8 @@ jobs:
       CHATRELAY_TEST_DATABASE_URL: postgresql+asyncpg://chat:chat@localhost:5432/chat
       CHATRELAY_TEST_REDIS_URL: redis://localhost:6379/0
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with: { python-version: "3.13" }
       - name: Install
         run: |
@@ -38,6 +38,6 @@ jobs:
     runs-on: ubuntu-latest
     needs: test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build image
         run: docker build -t chatrelay:${{ github.sha }} .
