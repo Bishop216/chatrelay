@@ -8,7 +8,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app import metrics
-from app.services.chat import ChatService, ConversationNotFound, DuplicateMessage
+from app.services.chat import ChatService, ConversationNotFound, DuplicateMessage, NothingToRegenerate, PreparedTurn
 from app.services.locks import LockBusy
 from app.services.rate_limit import RateLimiter
 
@@ -95,6 +95,41 @@ async def send_message(
             {"detail": "duplicate Idempotency-Key", "message_id": str(e.message_id) if e.message_id else None},
         ) from None
 
+    return _stream(chat, turn)
+
+
+@router.post("/conversations/{conversation_id}/regenerate")
+async def regenerate(
+    conversation_id: uuid.UUID,
+    user_id: str = Depends(get_user_id),
+    chat: ChatService = Depends(get_chat),
+    limiter: RateLimiter = Depends(get_rate_limiter),
+):
+    """Retry the latest reply after an `error` event or a dropped connection.
+
+    Answers the already-stored user message again instead of storing it twice.
+    409 if a reply is in progress, or if the latest reply already completed.
+    """
+    if not await limiter.allow(f"user:{user_id}"):  # a retry is still a model call: same budget
+        metrics.RATE_LIMITED.inc()
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "rate limit exceeded", headers={"Retry-After": "60"})
+
+    try:
+        turn = await chat.prepare_regenerate(conversation_id, user_id)
+    except ConversationNotFound:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "conversation not found") from None
+    except LockBusy:
+        metrics.CONVERSATION_BUSY.inc()
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "a reply is already being generated in this conversation"
+        ) from None
+    except NothingToRegenerate:
+        raise HTTPException(status.HTTP_409_CONFLICT, "the latest message already has a complete reply") from None
+
+    return _stream(chat, turn)
+
+
+def _stream(chat: ChatService, turn: PreparedTurn) -> StreamingResponse:
     return StreamingResponse(
         _sse(chat.stream_turn(turn)),
         media_type="text/event-stream",

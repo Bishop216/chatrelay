@@ -17,6 +17,10 @@ class ConversationNotFound(Exception):
     pass
 
 
+class NothingToRegenerate(Exception):
+    pass
+
+
 class DuplicateMessage(Exception):
     def __init__(self, message_id: uuid.UUID | None):
         super().__init__(f"duplicate message {message_id}")
@@ -113,6 +117,43 @@ class ChatService:
             await self._lock.release(lock_key, token)
             raise
         return PreparedTurn(conversation_id, message.id, history, lock_key, token)
+
+    async def prepare_regenerate(self, conversation_id: uuid.UUID, user_id: str) -> PreparedTurn:
+        """Answer the latest user message again, without storing it a second time.
+
+        This is the retry path after a failed or interrupted reply. Re-sending the text as a new
+        message would store the user's question twice and show it twice in the history.
+
+        Allowed only when the newest message is still unanswered: a failed or interrupted reply,
+        or a user message with no reply at all (e.g. the server crashed mid-turn). A completed
+        answer can't be regenerated, so the endpoint can't be used to re-roll answers at will.
+        """
+        lock_key = f"conversation:{conversation_id}"
+        token = await self._lock.acquire(lock_key)  # same lock as a normal turn: never both at once
+        try:
+            async with self._sessions() as session:
+                await self._get_owned_conversation(session, conversation_id, user_id)
+                newest = await session.scalar(
+                    select(Message)
+                    .where(Message.conversation_id == conversation_id)
+                    .order_by(Message.created_at.desc())
+                    .limit(1)
+                )
+                if newest is None or (newest.role == "assistant" and newest.status == MessageStatus.COMPLETE):
+                    raise NothingToRegenerate(conversation_id)
+                last_user_id = await session.scalar(
+                    select(Message.id)
+                    .where(Message.conversation_id == conversation_id, Message.role == "user")
+                    .order_by(Message.created_at.desc())
+                    .limit(1)
+                )
+            history = await self._load_history(conversation_id)
+            if last_user_id is None or not history or history[-1].role != "user":
+                raise NothingToRegenerate(conversation_id)
+        except BaseException:
+            await self._lock.release(lock_key, token)
+            raise
+        return PreparedTurn(conversation_id, last_user_id, history, lock_key, token)
 
     async def stream_turn(self, turn: PreparedTurn) -> AsyncIterator[dict]:
         parts: list[str] = []

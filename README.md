@@ -58,6 +58,8 @@ flowchart LR
 |---|---|---|
 | Primary model overloaded / 5xx / timeout before first token | Fallback model answers; the client doesn't notice | `test_fails_over_when_primary_fails_before_first_chunk`, `test_failover_is_invisible_to_the_client` |
 | Provider fails mid-answer | `error` event; partial text saved with status `failed` | `test_no_failover_after_text_was_sent`, `test_provider_failure_becomes_error_event_and_is_recorded` |
+| User retries after a failed reply | `POST /regenerate` answers the stored user message again; it is not stored twice | `test_regenerate_after_failure_answers_without_duplicating_the_user_message` |
+| Server crashed mid-turn (user message saved, no reply) | `POST /regenerate` answers it once the lock has expired | `test_regenerate_after_a_crash_left_the_message_unanswered` |
 | Provider keeps failing | Breaker opens; requests skip it for 30 s | `test_breaker_opens_after_threshold_and_skips_provider` |
 | Bad request / refusal | No failover; error reported | `test_non_retryable_error_is_not_failed_over` |
 | Two messages at once in one conversation | Second gets 409 | `test_concurrent_messages_in_one_conversation_get_409` |
@@ -88,6 +90,15 @@ curl -N -X POST localhost:8000/conversations/$CID/messages \
 curl localhost:8000/conversations/$CID/messages -H 'X-User-Id: alice'
 curl localhost:8000/metrics | grep chatrelay_
 ```
+
+### Retrying a failed reply
+When a stream ends with an `error` event (or the connection drops), the client calls:
+```bash
+curl -N -X POST localhost:8000/conversations/$CID/regenerate -H 'X-User-Id: alice'
+```
+It answers the latest user message again instead of re-sending it, so the question isn't stored twice. It
+returns 409 if a reply is already in progress or the latest reply already completed (it's a retry, not a
+"re-roll the answer" feature), and it counts against the same rate limit as a normal message.
 
 ## Tests
 

@@ -72,7 +72,7 @@ async def test_failed_answers_are_not_fed_back_to_the_model(make_client):
     await client.post(f"/conversations/{cid}/messages", json={"content": "first"}, headers=USER)
 
     turn = await container.chat.prepare_turn(uuid.UUID(cid), "alice", "second", None)
-    await container.redis.delete(turn.lock_key)
+    await container.redis.delete(f"lock:{turn.lock_key}")
     assert [(t.role, t.content) for t in turn.history] == [("user", "first"), ("user", "second")]
 
 
@@ -132,7 +132,7 @@ async def test_client_disconnect_saves_partial_answer_and_releases_lock(make_cli
 
     messages = await container.chat.list_messages(conversation.id, "alice")
     assert (messages[-1].status, messages[-1].content) == (MessageStatus.INTERRUPTED, "one ")
-    assert await container.redis.get(turn.lock_key) is None
+    assert await container.redis.get(f"lock:{turn.lock_key}") is None
 
 
 async def test_validation_rejects_empty_message(make_client):
@@ -140,3 +140,71 @@ async def test_validation_rejects_empty_message(make_client):
     cid = await new_conversation(client)
     resp = await client.post(f"/conversations/{cid}/messages", json={"content": ""}, headers=USER)
     assert resp.status_code == 422
+
+
+async def test_regenerate_after_failure_answers_without_duplicating_the_user_message(make_client):
+    flaky = FakeProvider("only", fail_with=OUTAGE, fail_after_chunks=1)
+    client, _ = await make_client([flaky])
+    cid = await new_conversation(client)
+    failed = await client.post(f"/conversations/{cid}/messages", json={"content": "hi"}, headers=USER)
+    assert parse_sse(failed.text)[-1][0] == "error"
+
+    flaky._fail_with = None  # the provider has recovered
+    resp = await client.post(f"/conversations/{cid}/regenerate", headers=USER)
+
+    assert resp.status_code == 200
+    events = parse_sse(resp.text)
+    assert events[-1][0] == "done"
+    # the model saw the user message once, not the failed partial answer
+    assert "".join(e[1]["text"] for e in events if e[0] == "delta") == "Echo: hi"
+    messages = (await client.get(f"/conversations/{cid}/messages", headers=USER)).json()
+    assert [(m["role"], m["status"]) for m in messages] == [
+        ("user", "complete"),
+        ("assistant", "failed"),  # kept for the record
+        ("assistant", "complete"),
+    ]
+
+
+async def test_regenerate_after_a_crash_left_the_message_unanswered(make_client):
+    _, container = await make_client()
+    conversation = await container.chat.create_conversation("alice")
+    turn = await container.chat.prepare_turn(conversation.id, "alice", "hello?", None)
+    await container.redis.delete(f"lock:{turn.lock_key}")  # simulate a crash: no reply saved, lock expired
+
+    regen = await container.chat.prepare_regenerate(conversation.id, "alice")
+    events = [e async for e in container.chat.stream_turn(regen)]
+
+    assert events[-1]["event"] == "done"
+    assert regen.user_message_id == turn.user_message_id
+
+
+async def test_regenerate_is_refused_when_the_latest_reply_completed(make_client):
+    client, _ = await make_client()
+    cid = await new_conversation(client)
+    await client.post(f"/conversations/{cid}/messages", json={"content": "hi"}, headers=USER)
+
+    resp = await client.post(f"/conversations/{cid}/regenerate", headers=USER)
+
+    assert resp.status_code == 409
+    assert "complete reply" in resp.json()["detail"]
+
+
+async def test_regenerate_on_an_empty_conversation_is_refused(make_client):
+    client, _ = await make_client()
+    cid = await new_conversation(client)
+    assert (await client.post(f"/conversations/{cid}/regenerate", headers=USER)).status_code == 409
+
+
+async def test_regenerate_releases_the_lock_when_refused(make_client):
+    client, _ = await make_client()
+    cid = await new_conversation(client)
+    await client.post(f"/conversations/{cid}/regenerate", headers=USER)  # 409: nothing to regenerate
+    resp = await client.post(f"/conversations/{cid}/messages", json={"content": "hi"}, headers=USER)
+    assert resp.status_code == 200  # the refused regenerate didn't leave the conversation locked
+
+
+async def test_regenerate_on_someone_elses_conversation_is_404(make_client):
+    client, _ = await make_client()
+    cid = await new_conversation(client)
+    resp = await client.post(f"/conversations/{cid}/regenerate", headers={"X-User-Id": "mallory"})
+    assert resp.status_code == 404
